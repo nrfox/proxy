@@ -1,0 +1,98 @@
+name: Update deps (z-stream)
+
+# The create-z-stream-release-branches Prow job cuts z-stream branches
+# (release-X.Y.Z) from this branch and merges the upstream release tag into them,
+# which leaves ossm/vendor out of date with the Envoy pinned in WORKSPACE. This
+# re-vendors a z-stream branch when it is created, like the "Update deps" step of
+# merge-upstream.yaml does for the y-stream branches.
+#
+# GitHub runs create workflows from the created branch itself, so this only runs
+# for a z-stream branch that contains this file: one cut from a y-stream branch
+# after this file was added to it.
+
+# TODO: Add workflow_dispatch to rerun a failed update. GitHub only offers manual
+# runs for workflows on the default branch, so it needs this file on master too.
+on:
+  create:
+
+concurrency:
+  group: update-deps-${{ github.ref_name }}
+
+jobs:
+  builder-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+    - name: Check branch
+      id: branch
+      env:
+        REF_TYPE: ${{ github.ref_type }}
+        REF_NAME: ${{ github.ref_name }}
+      run: |
+        if [[ ${REF_TYPE} == branch && ${REF_NAME} =~ ^release-[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "z-stream=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::${REF_TYPE} ${REF_NAME} is not a z-stream branch; skipping"
+        fi
+
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      if: steps.branch.outputs.z-stream == 'true'
+      with:
+        sparse-checkout: ossm/ci/builder-image
+        sparse-checkout-cone-mode: false
+
+    # The update-deps job's container is chosen before checkout, so read the
+    # branch's builder image here instead of hardcoding it per branch.
+    - name: Read builder image
+      if: steps.branch.outputs.z-stream == 'true'
+      id: image
+      run: echo "image=$(< ossm/ci/builder-image)" >> "$GITHUB_OUTPUT"
+
+  update-deps:
+    needs: builder-image
+    if: needs.builder-image.outputs.image != ''
+    runs-on: ubuntu-latest
+    # See merge-upstream.yaml: update-deps.sh must analyze the build against the
+    # builder's LLVM/clang toolchain, which a bare ubuntu-latest runner lacks.
+    container: ${{ needs.builder-image.outputs.image }}
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+    - name: Update deps
+      run: |
+        # The workspace is checked out by a different user than the container
+        # runs as; mark it safe so git commands don't abort on dubious ownership.
+        git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+        git config user.name "openshift-service-mesh-bot"
+        git config user.email "openshiftservicemeshbot@gmail.com"
+
+        ./ossm/scripts/update-deps.sh
+
+        # Reset the changes to compiler.bzl since we don't want to update it
+        # (WORKSPACE mode only; bazel modules branches don't need this)
+        if [ -f WORKSPACE ]; then
+          git checkout ossm/vendor/envoy_repo/compiler.bzl || true
+        fi
+
+        git add -A
+        git commit -m "Update deps" || true
+
+    - name: Create the PR
+      uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
+      with:
+        token: ${{ secrets.GIT_TOKEN }}
+        branch: update-deps-${{ github.ref_name }}
+        base: ${{ github.ref_name }}
+        title: "[${{ github.ref_name }}] Update deps"
+        body: "[${{ github.ref_name }}] Update deps - Automated"
+        commit-message: "[${{ github.ref_name }}] Update deps"
+        committer: openshift-service-mesh-bot <openshiftservicemeshbot@gmail.com>
+        author: openshift-service-mesh-bot <openshiftservicemeshbot@gmail.com>
+        labels: |
+          auto-merge
+          tide/merge-method-merge
